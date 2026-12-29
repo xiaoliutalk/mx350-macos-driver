@@ -13,9 +13,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.8</string>
+	<string>0.2.9</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.8</string>
+	<string>0.2.9</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>NMIntelFB</key>
@@ -27,7 +27,7 @@
 			<key>IOMatchCategory</key>
 			<string>IOFramebuffer</string>
 			<key>IOPCIPrimaryMatch</key>
-			<string>0x9b418086 0x9b3e8086 0x3e9b8086</string>
+			<string>0x9b418086 0x9b3e8086 0x3e9b8086 0x59178086 0x59168086</string>
 			<key>IOProbeScore</key>
 			<integer>60000</integer>
 			<key>IOProviderClass</key>
@@ -42,7 +42,7 @@
 			<key>IOMatchCategory</key>
 			<string>IOFramebuffer</string>
 			<key>IOPCIPrimaryMatch</key>
-			<string>0x9b418086 0x9b3e8086 0x3e9b8086</string>
+			<string>0x9b418086 0x9b3e8086 0x3e9b8086 0x59178086 0x59168086</string>
 			<key>IOProbeScore</key>
 			<integer>90000</integer>
 			<key>IOProviderClass</key>

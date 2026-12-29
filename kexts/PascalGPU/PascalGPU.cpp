@@ -338,6 +338,29 @@ class PascalGPU : public IOService {
     void mask32(uint32_t off, uint32_t m, uint32_t v) { wr32(off, (rd32(off) & ~m) | v); }
     void put32(const char *key, uint32_t v) { setProperty(key, v, 32); }
 
+    // v0.47.0: Pascal SM 6.1 family support (GP107 = 0x137, GP108 = 0x138 / MX150).
+    static bool chipArchIsSm61(uint32_t arch) { return arch == 0x137u || arch == 0x138u; }
+    uint32_t chipArch() const { return fMmio ? ((rd32(NV_PMC_BOOT_0) >> 20) & 0x1FFu) : 0u; }
+    bool isGp108() const { return fGp108 || chipArch() == 0x138u; }
+    // GP108 uses its own GR firmware for fecs/gpccs sig+inst+data (unique SHA-256);
+    // the bootloaders and sw_ctx/sw_nonctx/sw_bundle_init/sw_method_init are byte-identical
+    // to GP107/GP102 and intentionally keep the shared table entries.
+    const char *grUniqueFw(const char *family, const char *suffix) const {
+        const bool g108 = isGp108();
+        if (!strcmp(family, "fecs")) {
+            if (!strcmp(suffix, "sig.bin"))  return g108 ? "nvidia/gp108/gr/fecs_sig.bin"  : "nvidia/gp107/gr/fecs_sig.bin";
+            if (!strcmp(suffix, "inst.bin")) return g108 ? "nvidia/gp108/gr/fecs_inst.bin" : "nvidia/gp107/gr/fecs_inst.bin";
+            if (!strcmp(suffix, "data.bin")) return g108 ? "nvidia/gp108/gr/fecs_data.bin" : "nvidia/gp107/gr/fecs_data.bin";
+        } else {
+            if (!strcmp(suffix, "sig.bin"))  return g108 ? "nvidia/gp108/gr/gpccs_sig.bin"  : "nvidia/gp107/gr/gpccs_sig.bin";
+            if (!strcmp(suffix, "inst.bin")) return g108 ? "nvidia/gp108/gr/gpccs_inst.bin" : "nvidia/gp107/gr/gpccs_inst.bin";
+            if (!strcmp(suffix, "data.bin")) return g108 ? "nvidia/gp108/gr/gpccs_data.bin" : "nvidia/gp107/gr/gpccs_data.bin";
+        }
+        return "nvidia/gp107/gr/sw_ctx.bin";
+    }
+    void grBuildTiles(uint8_t tile[32], uint32_t &rowOffset, uint32_t tpcTotal,
+                      uint32_t gpcNr, const uint32_t tpcNr[2]) const;
+
     // lettura dalla VBIOS: oltre la fine restituisce zeri (nouveau legge parole intere anche a fine tabella)
     uint32_t romLen() const { return fRom ? fRom->getLength() : 0; }
     uint8_t rom8(uint32_t o) const { return o < romLen() ? ((const uint8_t *)fRom->getBytesNoCopy())[o] : 0; }
@@ -535,7 +558,10 @@ private:
     void acrTest(volatile uint8_t *bar1, bool cmpOk);
     bool acrVmmBuild(const uint8_t *img, uint32_t imgLen);
     const char *acrLoadB(const uint8_t *bl, uint32_t secCodeSz, uint32_t descOff, uint32_t *bindStat);
-    OSData *fFw[32] = {};
+    OSData *fFw[64] = {};   // v0.47.0: kFwCount grew to 37 with GP108 entries
+    bool fGp108 = false;                                    // v0.47.0: GP108 / MX150 detected in start()
+    uint32_t fGrCtxSize = 0x62400u;                         // FECS-reported GR context size (GP107 default; GP108 dynamic)
+    uint32_t fGrZcullSize = 0x50400u, fGrPmSize = 0x1d00u;  // FECS-reported ZCULL / PM sizes (GP107 default; GP108 dynamic)
     uint32_t fResetCount = 0;
     bool fGone = false;
     void vprInfo(const char *key);
@@ -1935,8 +1961,14 @@ void PascalGPU::grRecon() {
     putK(P, "409604", r604);
     putK(P, "gpc-nr", r604 & 0x1f);
     putK(P, "rop-nr", (r604 >> 16) & 0x1f);
-    snprintf(buf, sizeof buf, "%08x %08x", rd32(0x500000 + 0x2608), rd32(0x508000 + 0x2608));
-    strK(P, "tpc", buf);
+    {
+        const uint32_t gpcN = r604 & 0x1fu;
+        const uint32_t tA = rd32(0x500000 + 0x2608) & 0xffu;
+        const uint32_t tB = gpcN > 1 ? (rd32(0x508000 + 0x2608) & 0xffu) : 0u;
+        snprintf(buf, sizeof buf, "%08x %08x", tA, tB);
+        strK(P, "tpc", buf);
+        put32("PS-gpc-count", gpcN); put32("PS-tpc-count", tA + tB);
+    }
 
     // §1.5 VPR e WPR: selettore d'indice nei bit bassi, rimesso com'era alla fine
     uint32_t vprSaved = rd32(NV_PFB_VPR_INFO), wprSaved = rd32(NV_PFB_WPR_INFO);
@@ -2194,21 +2226,27 @@ IOReturn PascalGPU::fwLoad(const uint8_t *data, uint32_t len, uint64_t *slotOut)
     if (!data || !len || len > kFwMaxSize) return kIOReturnBadArgument;
     Sha256 s; uint8_t h[32];
     sha256Init(&s); sha256Update(&s, data, len); sha256Final(&s, h);
+    bool any = false;
+    uint32_t first = 0;
     for (uint32_t i = 0; i < kFwCount; i++) {
         if (kFwTable[i].size != len) continue;
         bool same = true;
         for (int b = 0; b < 32; b++) if (kFwTable[i].sha[b] != h[b]) { same = false; break; }
         if (!same) continue;
+        // v0.47.0: several table entries can share one blob (GP108 fecs_bl/gpccs_bl/sw_*
+        // are byte-identical to GP107/GP102).  Fill every matching slot so chip-specific
+        // lookups work regardless of which directory the file came from.
         OSData *d = OSData::withBytes(data, len);
         if (!d) return kIOReturnNoMemory;
         IOLockLock(fCmdLock);
         OSSafeReleaseNULL(fFw[i]);
         fFw[i] = d;
         IOLockUnlock(fCmdLock);
-        *slotOut = i;
+        if (!any) first = i;
+        any = true;
         PSLOG("pascalctl: firmware %s caricato (%u byte, slot %u)", kFwTable[i].name, len, i);
-        return kIOReturnSuccess;
     }
+    if (any) { *slotOut = first; return kIOReturnSuccess; }
     PSLOG("pascalctl: firmware rifiutato (%u byte, hash sconosciuto)", len);
     return kIOReturnNotPermitted;
 }
@@ -2290,7 +2328,7 @@ IOReturn PascalGPU::resetGpu() {
     putK(P, "pci-id-off", idOff); putK(P, "pci-id-on", idOn);
 
     const char *r = nullptr;
-    if (idOn != 0x1c9410de && idOn != 0x1c8d10de) { fGone = true; r = "GPU non tornata"; }
+    if (idOn != 0x1c9410de && idOn != 0x1c8d10de && idOn != 0x1d1010de && idOn != 0x1d1210de) { fGone = true; r = "GPU non tornata"; }
     else {
         // §2.6 BAR0 di nuovo, controllo dell'identità e del POST azzerato
         fBar0 = fPci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
@@ -2299,7 +2337,7 @@ IOReturn PascalGPU::resetGpu() {
         putK(P, "boot0", boot0);
         bool postAfterOn = (rd32(NV_DEVINIT_STATUS) & 0x2) != 0;
         strK(P, "post-after-on", postAfterOn ? "Yes" : "No");
-        if (!fMmio || ((boot0 >> 20) & 0x1FF) != 0x137) { fGone = true; r = "GPU non riconosciuta"; }
+        if (!fMmio || !chipArchIsSm61((boot0 >> 20) & 0x1FF)) { fGone = true; r = "GPU non riconosciuta"; }
         else if (postAfterOn) r = "GPU non spenta (POST ancora fatto)";
         else {
             fNvMayUse = false;                              // 0.41.0: verified power-off, no DMA can be in flight
@@ -2382,7 +2420,7 @@ IOReturn PascalGPU::wprLoad(const uint8_t *d, uint32_t len) {
             bool ok2 = (s2 >= 0 && fFw[s2] && fFw[s2]->getLength() == 192 && !memcmp(d + lsb, fFw[s2]->getBytesNoCopy(), 192));
             if (!ok1 && !ok2) return kIOReturnNotPermitted;
         } else {
-            const char *sn = id == 2 ? "nvidia/gp107/gr/fecs_sig.bin" : "nvidia/gp107/gr/gpccs_sig.bin";
+            const char *sn = id == 2 ? grUniqueFw("fecs", "sig.bin") : grUniqueFw("gpccs", "sig.bin");
             int s = fwSlot(sn);
             if (s < 0 || !fFw[s] || fFw[s]->getLength() != 192 || memcmp(d + lsb, fFw[s]->getBytesNoCopy(), 192))
                 return kIOReturnNotPermitted;
@@ -2919,6 +2957,57 @@ void PascalGPU::acrTest(volatile uint8_t *bar1, bool cmpOk) {
 #include "gr_sw_01.h"        // Nouveau v6.6 sw_ctx/sw_bundle_init/sw_method_init
 #include "gr_mmio_01.h"      // Nouveau gp107 runtime MMIO list
 
+// v0.47.0: gf100_gr_oneinit_tiles() tile->GPC map for gpc_nr 1..2 and tpc_max=3 (GP107/GP108).
+// GP107 (2 GPC, 2+3 TPC) reproduces tile [1,0,1,1,0] / rowOffset 1; GP108 (1 GPC, 3 TPC) gives [0,0,0] / 2.
+void PascalGPU::grBuildTiles(uint8_t tile[32], uint32_t &rowOffset, uint32_t tpcTotal,
+                             uint32_t gpcNr, const uint32_t tpcNr[2]) const {
+    static const uint8_t primes[] = { 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61 };
+    switch (tpcTotal) {
+    case 15: rowOffset = 0x06; break;
+    case 14: rowOffset = 0x05; break;
+    case 13: rowOffset = 0x02; break;
+    case 11: rowOffset = 0x07; break;
+    case 10: rowOffset = 0x06; break;
+    case 7: case 5: rowOffset = 0x01; break;
+    case 3: rowOffset = 0x02; break;
+    case 2: case 1: rowOffset = 0x01; break;
+    default:
+        rowOffset = 0x03;
+        for (uint32_t i = 0; i < (uint32_t)(sizeof primes / sizeof primes[0]); i++)
+            if (tpcTotal % primes[i]) { rowOffset = primes[i]; break; }
+        break;
+    }
+    for (uint32_t i = 0; i < 32; i++) tile[i] = 0;
+    if (gpcNr < 1) gpcNr = 1;
+    if (gpcNr > 2) gpcNr = 2;
+    uint8_t gpcMap[2] = { 0, 1 };
+    bool sorted = false;
+    while (!sorted) {
+        sorted = true;
+        for (uint32_t i = 0; i + 1 < gpcNr; i++)
+            if (tpcNr[gpcMap[i + 1]] > tpcNr[gpcMap[i]]) {
+                const uint8_t sw = gpcMap[i]; gpcMap[i] = gpcMap[i + 1]; gpcMap[i + 1] = sw; sorted = false;
+            }
+    }
+    const uint32_t tpcMax = 3;
+    uint32_t mul = gpcNr * tpcMax;
+    mul = (mul & 1u) ? 2u : 1u;
+    const int32_t denom = (int32_t)(gpcNr * tpcMax * mul);
+    int32_t frac[2] = { 0, 0 }, runErr[2] = { 0, 0 };
+    for (uint32_t i = 0; i < gpcNr; i++) {
+        frac[i] = (int32_t)(tpcNr[gpcMap[i]] * gpcNr * mul);
+        const int32_t ierr = (int32_t)i * (int32_t)tpcMax * (int32_t)mul - denom / 2;
+        runErr[i] = frac[i] + ierr;
+    }
+    uint32_t ti = 0;
+    while (ti < tpcTotal) {
+        for (uint32_t j = 0; j < gpcNr && ti < tpcTotal; j++) {
+            if (runErr[j] * 2 >= denom) { tile[ti++] = gpcMap[j]; runErr[j] += frac[j] - denom; }
+            else runErr[j] += frac[j];
+        }
+    }
+}
+
 const char *PascalGPU::grInitTrace() {
     // Nouveau gp107_gr_load() applies the verified sw_nonctx stream and then
     // runs gf100_gr_init()'s generation-specific callbacks.  The callbacks
@@ -2943,11 +3032,34 @@ const char *PascalGPU::grInitTrace() {
     // gk104_gr_init_vsc_stream_master()
     wr32(0x503018, 1);
 
-    // gf117_gr_init_zcull(), matching real MX350 GP107 topology (GPC0=2 TPCs, GPC1=3 TPCs).
-    wr32(0x418980, 0x00012100);
-    wr32(0x503914, 0x00000102); wr32(0x503910, 0x00040005); wr32(0x503918, 0x0019999a);
-    wr32(0x50b914, 0x00000103); wr32(0x50b910, 0x00040005); wr32(0x50b918, 0x0019999a);
-    wr32(0x41bfd4, 0x0019999a); // GPC_BCAST(0x3fd4) (was typo 0x4183d4 -> badf5040)
+    // v0.47.0: runtime GPC/TPC topology (GP107: 2 GPC 2+3 TPC; GP108: 1 GPC 3 TPC).
+    uint32_t gpcNr = rd32(0x409604) & 0x1fu;
+    uint32_t tpcNr[2] = { rd32(0x502608) & 0xffu, 0u };
+    if (gpcNr == 0) { gpcNr = isGp108() ? 1u : 2u; tpcNr[0] = isGp108() ? 3u : 2u; }
+    if (gpcNr < 1) gpcNr = 1;
+    if (gpcNr > 2) gpcNr = 2;
+    if (gpcNr > 1) tpcNr[1] = rd32(0x50a608) & 0xffu;
+    const uint32_t tpcTotal = tpcNr[0] + tpcNr[1];
+    if (!tpcTotal || tpcNr[0] > 3 || tpcNr[1] > 3) return "topologia GR non valida";
+    uint8_t tile[32] = {}; uint32_t rowOff = 0;
+    grBuildTiles(tile, rowOff, tpcTotal, gpcNr, tpcNr);
+
+    // gf117_gr_init_zcull() generalized from the topology (MX350 values unchanged:
+    // 0x418980=0x00012100, GPC0 0x102/GPC1 0x103, 0x40005, magic 0x0019999a).
+    const uint32_t magic = (0x00800000u + tpcTotal - 1u) / tpcTotal;
+    uint32_t zdata = 0; uint8_t bank[2] = { 0, 0 };
+    for (uint32_t j = 0; j < 8 && j < tpcTotal; j++) {
+        zdata |= (uint32_t)bank[tile[j]] << (j * 4);
+        bank[tile[j]]++;
+    }
+    wr32(0x418980, zdata);
+    for (uint32_t g = 0; g < gpcNr; g++) {
+        const uint32_t gz = 0x503000 + g * 0x8000;
+        wr32(gz + 0x914, (rowOff << 8) | tpcNr[g]);
+        wr32(gz + 0x910, 0x00040000u | tpcTotal);
+        wr32(gz + 0x918, magic);
+    }
+    wr32(0x41bfd4, magic); // GPC_BCAST(0x3fd4) (was typo 0x4183d4 -> badf5040)
 
     // gm200_gr_init_num_active_ltcs() and gp100_gr_init_rop_active_fbps().
     wr32(0x4188ac, rd32(0x100800)); wr32(0x41833c, rd32(0x100804));
@@ -2968,12 +3080,12 @@ const char *PascalGPU::grInitTrace() {
     wr32(0x404000, 0xc0000000); wr32(0x404600, 0xc0000000); wr32(0x408030, 0xc0000000);
     wr32(0x406018, 0xc0000000); wr32(0x404490, 0xc0000000);
     wr32(0x405840, 0xc0000000); wr32(0x405844, 0x00ffffff);
-    for (uint32_t g = 0; g < 2; g++) {
+    for (uint32_t g = 0; g < gpcNr; g++) {
         const uint32_t gb = 0x500000 + g * 0x8000;
         const uint32_t pb = 0x503000 + g * 0x8000;
         wr32(gb + 0x420, 0xc0000000); wr32(gb + 0x900, 0xc0000000);
         wr32(gb + 0x1028, 0xc0000000); wr32(gb + 0x824, 0xc0000000);
-        const uint32_t nt = g ? 3 : 2;
+        const uint32_t nt = tpcNr[g];
         for (uint32_t t = 0; t < nt; t++) {
             const uint32_t tu = 0x504000 + g * 0x8000 + t * 0x800;
             wr32(tu + 0x508, 0xffffffff); wr32(tu + 0x50c, 0xffffffff);
@@ -3067,10 +3179,16 @@ bool PascalGPU::fecsTest(bool acrOk) {
         {
             const uint32_t topo = rd32(0x409604);
             const uint32_t gpcNr = topo & 0x1f;
-            const uint32_t t0 = rd32(0x502608) & 0xff, t1 = rd32(0x50a608) & 0xff;
+            const uint32_t t0 = rd32(0x502608) & 0xff, t1 = (gpcNr > 1) ? (rd32(0x50a608) & 0xff) : 0u;
             putK(P, "gpc-nr", gpcNr); putK(P, "rop-nr", (topo >> 16) & 0x1f);
             putK(P, "tpc-nr0", t0); putK(P, "tpc-nr1", t1);
-            if (gpcNr != 2 || t0 != 2 || t1 != 3) fail = "topologia GR inattesa per MX350";
+            put32("PS-gpc-count", gpcNr); put32("PS-tpc-count", t0 + t1);
+            if (isGp108()) {
+                // absent GPC1 (0x50a608) is not read: some firmware returns 0xff on missing units
+                if (gpcNr != 1 || t0 < 1 || t0 > 3) fail = "topologia GR inattesa per GP108";
+            } else {
+                if (gpcNr != 2 || t0 != 2 || t1 != 3) fail = "topologia GR inattesa per MX350";
+            }
         }
     }
     if (!fail) { stage = "init GR"; fail = grInitTrace(); putK(P, "400700", rd32(0x400700)); }
@@ -3104,7 +3222,19 @@ bool PascalGPU::fecsTest(bool acrOk) {
         if (!sCtx || !sZcull || !sPm) fail = "FECS non risponde";
     }
     // CTX/ZCULL match GP107; PM size is 0x1800 on MX350's one-ROP/64-bit FBPA config.
-    bool same = sCtx == 0x62400 && sZcull == 0x50400 && (sPm == 0x1d00 || sPm == 0x1800);
+    // v0.47.0: GP108 (1 GPC / 3 TPC / 16 ROP) answers with smaller sizes; there is no
+    // GP107 reference trace for it, so accept the plausible range and record the values.
+    bool same;
+    if (isGp108()) {
+        same = sCtx >= 0x4000u && sCtx <= 0x62400u && sZcull >= 0x4000u && sZcull <= 0x62400u &&
+               sPm >= 0x80u && sPm <= 0x4000u;
+        fGrCtxSize = sCtx;
+    } else {
+        same = sCtx == 0x62400 && sZcull == 0x50400 && (sPm == 0x1d00 || sPm == 0x1800);
+        fGrCtxSize = 0x62400u;
+    }
+    fGrZcullSize = sZcull; fGrPmSize = sPm;
+    putK(P, "ctx-size", sCtx); putK(P, "zcull-size", sZcull); putK(P, "pm-size", sPm);
     strK(P, "same-as-nouveau", same ? "Yes" : "No");
     strK(P, "stage", stage);
     const char *r = fail ? fail : same ? "FECS e GPCCS avviati" : "FECS risponde, valori diversi dalla traccia";
@@ -3192,6 +3322,15 @@ bool PascalGPU::goldenTest() {
     const char *P = "golden", *fail = nullptr, *stage = "memoria";
     uint32_t diff = 0, nonZero = 0, done = 0;
     bool head = false, bound = false;
+    // v0.47.0: runtime topology (GP107 2 GPC 2+3 TPC, GP108 1 GPC 3 TPC)
+    uint32_t gpcNr = rd32(0x409604) & 0x1fu;
+    uint32_t tpcCnt[2] = { rd32(0x502608) & 0xffu, 0u };
+    if (gpcNr == 0) { gpcNr = isGp108() ? 1u : 2u; tpcCnt[0] = isGp108() ? 3u : 2u; }
+    if (gpcNr < 1) gpcNr = 1;
+    if (gpcNr > 2) gpcNr = 2;
+    if (gpcNr > 1) tpcCnt[1] = rd32(0x50a608) & 0xffu;
+    const uint32_t tpcTot = tpcCnt[0] + tpcCnt[1];
+    if (!tpcTot || tpcCnt[0] > 3 || tpcCnt[1] > 3) { strK(P, "result", "topologia GR non valida"); return false; }
     strK(P, "result", "in corso");
     uint64_t t0 = nowNs();
     if (!goldenMem()) fail = "memoria, tabelle o TLB";
@@ -3254,42 +3393,38 @@ bool PascalGPU::goldenTest() {
         mask32(0x405800, 0x08000000, 0x08000000);
         mask32(0x419c00, 0x00000008, 0x00000008);
         const uint32_t gpcBase[2] = { 0x500000, 0x508000 };
-        const uint32_t tpcCount[2] = { 2, 3 };
-        const uint32_t ppcTpcMask[2] = { rd32(gpcBase[0] + 0xc30), rd32(gpcBase[1] + 0xc30) };
+        const uint32_t tpcCount[2] = { tpcCnt[0], tpcCnt[1] };
+        const uint32_t ppcTpcMask[2] = { rd32(gpcBase[0] + 0xc30), gpcNr > 1 ? rd32(gpcBase[1] + 0xc30) : 0u };
         uint32_t sm = 0;
-        for (uint32_t t = 0; t < 3; t++) for (uint32_t g = 0; g < 2; g++) if (t < tpcCount[g]) { sm++;
+        for (uint32_t t = 0; t < 3; t++) for (uint32_t g = 0; g < gpcNr; g++) if (t < tpcCount[g]) { sm++;
             const uint32_t u = 0x504000 + g * 0x8000 + t * 0x800;
             // gp107 uses gm107_grctx_generate_sm_id: three writes, no
             // gf100-era 0x4e8 register.
             wr32(u + 0x698, sm - 1); wr32(gpcBase[g] + 0xc10 + t * 4, sm - 1); wr32(u + 0x088, sm - 1);
         }
         putK(P, "sm-count", sm);
+        put32("PS-golden-sm-count", sm);
         wr32(0x405870, 0x23); wr32(0x406028, 0x23);
-        // Exact gf100_gr_oneinit_tiles + gf117_grctx_generate_rop_mapping.
-        uint8_t tile[32] = {}, gpcMap[2] = { 1, 0 }; // sort TPC counts descending: GPC1=3, GPC0=2
-        const uint32_t denom = 6, initFrac[2] = { 6, 4 };
-        int32_t runErr[2] = { (int32_t)initFrac[0] - 3, (int32_t)initFrac[1] };
-        uint32_t ti = 0;
-        while (ti < 5) for (uint32_t g = 0; g < 2 && ti < 5; g++) {
-            if (runErr[g] * 2 >= (int32_t)denom) { tile[ti++] = gpcMap[g]; runErr[g] += (int32_t)initFrac[g] - (int32_t)denom; }
-            else runErr[g] += (int32_t)initFrac[g];
-        }
+        // v0.47.0: Exact gf100_gr_oneinit_tiles + gf117_grctx_generate_rop_mapping (runtime topology).
+        uint8_t tile[32] = {}; uint32_t rowOff = 0;
+        grBuildTiles(tile, rowOff, tpcTot, gpcNr, tpcCount);
         uint32_t rop[6] = {};
         for (uint32_t i = 0; i < 32; i++) rop[i / 6] |= (tile[i] & 7u) << ((i % 6) * 5);
-        uint32_t ntpcv = 5, shift = 0; while (!(ntpcv & (1u << 4))) { ntpcv <<= 1; shift++; }
+        uint32_t ntpcv = tpcTot, shift = 0; while (!(ntpcv & (1u << 4))) { ntpcv <<= 1; shift++; }
         uint32_t ropMagic0 = (ntpcv << 16) | (shift << 21) | (((1u << 5) % ntpcv) << 24);
         uint32_t ropMagic1 = 0; for (uint32_t i = 1; i < 7; i++) ropMagic1 |= ((1u << (i + 5)) % ntpcv) << ((i - 1) * 5);
-        wr32(0x418bb8, 0x00000501); for (uint32_t i = 0; i < 6; i++) wr32(0x418b08 + i * 4, rop[i]);
-        wr32(0x41bfd0, 0x00000501 | ropMagic0); wr32(0x41bfe4, ropMagic1); for (uint32_t i = 0; i < 6; i++) wr32(0x41bf00 + i * 4, rop[i]);
-        wr32(0x4078bc, 0x00000501); for (uint32_t i = 0; i < 6; i++) wr32(0x40780c + i * 4, rop[i]);
+        const uint32_t ropTag = (tpcTot << 8) | rowOff;
+        wr32(0x418bb8, ropTag); for (uint32_t i = 0; i < 6; i++) wr32(0x418b08 + i * 4, rop[i]);
+        wr32(0x41bfd0, ropTag | ropMagic0); wr32(0x41bfe4, ropMagic1); for (uint32_t i = 0; i < 6; i++) wr32(0x41bf00 + i * 4, rop[i]);
+        wr32(0x4078bc, ropTag); for (uint32_t i = 0; i < 6; i++) wr32(0x40780c + i * 4, rop[i]);
         uint32_t ppcMin = 0xffffffffu;
-        for (uint32_t g = 0; g < 2; g++) {
+        for (uint32_t g = 0; g < gpcNr; g++) {
             const uint32_t n = (uint32_t)__builtin_popcount(ppcTpcMask[g]);
             if (n && n < ppcMin) ppcMin = n;
         }
         if (ppcMin == 0xffffffffu) ppcMin = 1;
         uint32_t skip[8] = {};
-        for (uint32_t g = 0; g < 2; g++) {
+        for (uint32_t g = 0; g < gpcNr; g++) {
             uint32_t n = (uint32_t)__builtin_popcount(ppcTpcMask[g]), m = ppcTpcMask[g], orig = m;
             while (n-- > ppcMin) m &= m - 1;
             skip[g] = m ^ orig;
@@ -3376,7 +3511,9 @@ bool PascalGPU::goldenTest() {
         Sha256 sh; uint8_t h[32]; char hex[65], list[2][20 * 25 + 8]; uint32_t lp[2] = { 0, 0 }, k = 0, w0[14] = {};
         list[0][0] = list[1][0] = 0;
         sha256Init(&sh);
-        for (uint32_t i = 0; i < kGoldenRefWords; i++) {
+        const uint32_t cmpWords = isGp108() ? ((fGrCtxSize / 4u) < kGoldenRefWords ? (fGrCtxSize / 4u) : kGoldenRefWords)
+                                            : kGoldenRefWords;
+        for (uint32_t i = 0; i < cmpWords; i++) {
             uint32_t v = vR(kGdCtx + kGdReserved + i * 4);
             uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
             sha256Update(&sh, b, 4);
@@ -3396,7 +3533,10 @@ bool PascalGPU::goldenTest() {
         for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
         strK(P, "sha256", hex); putK(P, "non-zero", nonZero); putK(P, "diff-words", diff);
         strK(P, "diff-list", list[0]); strK(P, "diff-list2", list[1]);
-        head = w0[0] == 0 && w0[1] == 0x31d00 && w0[2] == 2 && w0[9] == 0x50400 && (w0[12] == 0x1d00 || w0[12] == 0x1800) && (w0[13] == 1 || w0[13] == 2);
+        if (isGp108())
+            head = w0[0] == 0 && w0[2] == gpcNr && w0[9] == fGrZcullSize && w0[12] == fGrPmSize && w0[13] >= 1 && w0[13] <= 4;
+        else
+            head = w0[0] == 0 && w0[1] == 0x31d00 && w0[2] == 2 && w0[9] == 0x50400 && (w0[12] == 0x1d00 || w0[12] == 0x1800) && (w0[13] == 1 || w0[13] == 2);
         strK(P, "header-ok", head ? "Yes" : "No");
         vW(kGdInst + 0x210, 0); vW(kGdInst + 0x214, 0);
         OSSynchronizeIO();
@@ -3404,6 +3544,7 @@ bool PascalGPU::goldenTest() {
     putK(P, "ms", (uint32_t)((nowNs() - t0) / 1000000));
     strK(P, "stage", stage);
     const char *r = fail ? fail : !head ? "immagine salvata, intestazione diversa" :
+                    isGp108() ? "golden salvato (GP108, riferimento GP107 non applicabile)" :
                     diff ? "golden salvato, parole diverse da nouveau" : "golden identico a nouveau";
     strK(P, "result", r);
     PSLOG("golden: %s (%s; diff %u, non zero %u)", r, stage, diff, nonZero);
@@ -4304,7 +4445,8 @@ void PascalGPU::grchTest(bool cp) {
         same = same && vR(kGdCtx + 0x10) == nMmio && vR(kGdCtx + 0x14) == kGcMmioVa && vR(kGdInst + 0x210) == 0x377004 &&
                vR(kGdInst + 0x200) == (kGdPd3 | (1u << 10) | (1u << 11)) && vR(kGcPb + 0x100 + 4) == kGcClass &&
                gdPtGet(kGdCtxVa) == ((kGdCtx >> 4) | 0x21);
-        for (uint32_t o = 0x40; o < 0x62400 && same; o += 4)                          // oltre i campi riscritti
+        const uint32_t ctxCmp = isGp108() ? (fGrCtxSize < 0x62400u ? fGrCtxSize : 0x62400u) : 0x62400u;
+        for (uint32_t o = 0x40; o < ctxCmp && same; o += 4)                           // oltre i campi riscritti
             if (o != 0xf4 && o != 0xf8 && vR(kGdCtx + o) != vR(kGdCtx + kGdReserved + o)) same = false;
         if (cp && !fail) same = same && cpMemOk();
         strK(P, "memory-verify", same ? "Yes" : "No");
@@ -4461,7 +4603,7 @@ IOReturn PascalGPU::runCommand(uint32_t id, uint64_t *seqOut) {
     if (!fCmdLock || !IOLockTryLock(fCmdLock)) return kIOReturnBusy;
     if (fSession) { IOLockUnlock(fCmdLock); return kIOReturnBusy; }   // re-checked under the lock
     IOReturn ret = kIOReturnSuccess;
-    if (fGone || !fMmio || ((rd32(NV_PMC_BOOT_0) >> 20) & 0x1FF) != 0x137) ret = kIOReturnNotReady;   // GPU sparita o non GP107
+    if (fGone || !fMmio || !chipArchIsSm61((rd32(NV_PMC_BOOT_0) >> 20) & 0x1FF)) ret = kIOReturnNotReady;   // GPU sparita o non GP107/GP108
     else if (!(rd32(NV_DEVINIT_STATUS) & 0x2)) ret = kIOReturnNotReady;                       // POST non fatto
     else {
         fCmdFlag = flag;
@@ -6084,24 +6226,31 @@ bool PascalGPU::start(IOService *provider) {
     put32("PS-pci-bar1", bar1);
     setProperty("PS-hardware-registration", "PCI-backed; acceleration unavailable");
     const bool mx350 = pciId == 0x1c9410deu;
-    setProperty("PS-pci-identity", mx350 ? "10de:1c94" : (pciId == 0x1c8d10deu ? "10de:1c8d" : "unexpected"));
-    setProperty("PS-topology-source", "live Lenovo baseline: GPC0=3,TPC=2; GPC1=2,TPC=3");
+    const bool gtx1050 = pciId == 0x1c8d10deu;
+    const bool mx150 = pciId == 0x1d1010deu || pciId == 0x1d1210deu;
+    setProperty("PS-pci-identity", mx350 ? "10de:1c94" : gtx1050 ? "10de:1c8d" :
+                (mx150 ? (pciId == 0x1d1010deu ? "10de:1d10" : "10de:1d12") : "unexpected"));
+    setProperty("PS-topology-source", "runtime GPC/TPC from GR 0x409604/0x502608/0x50a608");
     // Publish truthful human-readable identification on the PCI provider so
-    // System Information can show the actual GP107 GTX 1050 device.  These
-    // labels do not register IOAccelerator/Metal or claim display ownership.
-    if (mx350 || pciId == 0x1c8d10deu) {
-        fPci->setProperty("model", mx350 ? "NVIDIA GeForce MX350" : "NVIDIA GeForce GTX 1050");
+    // System Information can show the actual Pascal GPU.  These labels do not
+    // register IOAccelerator/Metal or claim display ownership.
+    if (mx350 || gtx1050 || mx150) {
+        const char *model = mx350 ? "NVIDIA GeForce MX350" : gtx1050 ? "NVIDIA GeForce GTX 1050" : "NVIDIA GeForce MX150";
+        const uint32_t vramMb = gtx1050 ? 4096u : 2048u;
+        fPci->setProperty("model", model);
         fPci->setProperty("vendor", "NVIDIA");
         fPci->setProperty("device_type", "GPU");
-        fPci->setProperty("chipset-model", mx350 ? "NVIDIA GeForce MX350 (GP107, 2 GiB)" : "NVIDIA GeForce GTX 1050 (GP107)");
-        if (OSNumber *vram = OSNumber::withNumber(mx350 ? 2048 : 4096, 32)) {
+        fPci->setProperty("chipset-model", mx150 ? "NVIDIA GeForce MX150 (GP108, 2 GiB)" :
+                          mx350 ? "NVIDIA GeForce MX350 (GP107, 2 GiB)" : "NVIDIA GeForce GTX 1050 (GP107)");
+        if (OSNumber *vram = OSNumber::withNumber(vramMb, 32)) {
             fPci->setProperty("VRAM,totalMB", vram);
             vram->release();
         }
-        fPci->setProperty("PS-pci-model-source", mx350 ? "PCI 10de:1c94; subsystem 1d72:0010; 2 GiB" : "PCI 10de:1c8d; Lenovo subsystem 17aa:38ec");
-        setProperty("PS-model", mx350 ? "NVIDIA GeForce MX350" : "NVIDIA GeForce GTX 1050");
-        setProperty("PS-chipset", "GP107");
-        put32("PS-vram-total-mb", mx350 ? 2048 : 4096);
+        fPci->setProperty("PS-pci-model-source", mx150 ? "PCI 10de:1d10/1d12; MECHREVO S1 MX150 2 GiB GDDR5" :
+                          mx350 ? "PCI 10de:1c94; subsystem 1d72:0010; 2 GiB" : "PCI 10de:1c8d; Lenovo subsystem 17aa:38ec");
+        setProperty("PS-model", model);
+        setProperty("PS-chipset", mx150 ? "GP108" : "GP107");
+        put32("PS-vram-total-mb", vramMb);
     }
     fCmdLock = IOLockAlloc();
     PSLOG("avvio su macOS kernel %d.%d", version_major, version_minor);
@@ -6112,9 +6261,11 @@ bool PascalGPU::start(IOService *provider) {
     if (fBar0) { fMmio = (volatile uint8_t *)fBar0->getVirtualAddress(); fBar0Len = (uint32_t)fBar0->getLength(); }
 
     uint32_t boot0 = rd32(NV_PMC_BOOT_0);
+    fGp108 = ((boot0 >> 20) & 0x1FFu) == 0x138u;
+    put32("PS-chip-arch", (boot0 >> 20) & 0x1FFu);
     uint32_t t0 = rd32(NV_PTIMER_TIME_0); IODelay(1000); uint32_t t1 = rd32(NV_PTIMER_TIME_0);
-    if (((boot0 >> 20) & 0x1FF) != 0x137 || t0 == t1) {
-        PSLOG("GPU non pronta o non GP107 (PMC_BOOT_0 0x%08x): mi fermo", boot0);
+    if (!chipArchIsSm61((boot0 >> 20) & 0x1FFu) || t0 == t1) {
+        PSLOG("GPU non pronta o non Pascal SM 6.1 GP107/GP108 (PMC_BOOT_0 0x%08x): mi fermo", boot0);
         setProperty("PS-result", "gpu non pronta");
     } else {
         report("prima");
@@ -6133,7 +6284,11 @@ bool PascalGPU::start(IOService *provider) {
     if (rd32(NV_DEVINIT_STATUS) & 0x2) {
         reportFifo(); probeBar1(); grRecon(); scrubTest();
         // V6.11f: Early-boot VBIOS native P3 2505 MHz DRAMPLL MCLK (fbv=1), auto-fallback to P5 810 MHz if train fails; -ppostnomclk disables
-        if (!bootFlag("-ppostnomclk") && fRom) {
+        // v0.47.0: the 2505 MHz DRAMPLL plan is GP107/MX350 VBIOS-specific.  On GP108/MX150 keep
+        // the VBIOS/PMU POST memory clock (1502 MHz GDDR5 on MECHREVO S1) unless -ppostmclk108.
+        const bool mclkPlan = fRom && (!fGp108 || bootFlag("-ppostmclk108"));
+        setProperty("PS-mclk-policy", fGp108 ? "vbios-default (GP108)" : "gp107-2505");
+        if (!bootFlag("-ppostnomclk") && mclkPlan) {
             uint64_t mclkOut[4] = { 0, 0, 0, 0 };
             if (pmu580MclkControl(2505u, mclkOut) != kIOReturnSuccess) {
                 (void)pmu580MclkControl(810u, mclkOut);
@@ -6192,23 +6347,25 @@ IOReturn PascalGPU::setPowerState(unsigned long ordinal, IOService *whatDevice) 
     uint32_t boot0 = 0xffffffffu;
     for (int i = 0; i < 40; i++) {
         boot0 = rd32(NV_PMC_BOOT_0);
-        if (boot0 != 0xffffffffu && ((boot0 >> 20) & 0x1ffu) == 0x137u) break;
+        if (boot0 != 0xffffffffu && chipArchIsSm61((boot0 >> 20) & 0x1ffu)) break;
         IOSleep(5);
     }
-    if (boot0 != 0xffffffffu && ((boot0 >> 20) & 0x1ffu) == 0x137u) {
+    if (boot0 != 0xffffffffu && chipArchIsSm61((boot0 >> 20) & 0x1ffu)) {
         if (!(rd32(NV_DEVINIT_STATUS) & 0x2u) && fRom) {
             if (runDevinit() && !bootFlag("-ppostnopreos")) runPreOs();
         }
         (void)pgaTryPcie3(fPci, this, fMmio, fBar0Len);
-        if (!bootFlag("-ppostnomclk") && fRom && (rd32(NV_DEVINIT_STATUS) & 0x2u)) {
+        if (!bootFlag("-ppostnomclk") && fRom && (rd32(NV_DEVINIT_STATUS) & 0x2u) && (!fGp108 || bootFlag("-ppostmclk108"))) {
             uint64_t mclkOut[4] = {};
             if (pmu580MclkControl(2505u, mclkOut) != kIOReturnSuccess)
                 (void)pmu580MclkControl(810u, mclkOut);
         }
         uint64_t pmuOut[4] = {};
         if (pmu580Boot(pmuOut) == kIOReturnSuccess) {
+            // v0.47.0: the 580 VOLT/CLK board-object layout is tuned to MX350 VBIOS PSV values
+            // (700..1050 mV / 6250 uV DAC).  On GP108/MX150 keep PMU default voltages unless opted in.
             uint64_t nafOut[4] = {};
-            (void)pmu580NafllInit(nafOut);
+            if (!fGp108 || bootFlag("-ppostgp108nafll")) (void)pmu580NafllInit(nafOut);
         }
         pmu580ReadTelemetry();
         fS3WakeCount++;

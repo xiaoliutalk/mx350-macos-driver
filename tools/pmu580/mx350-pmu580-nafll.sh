@@ -17,6 +17,13 @@ done
 if ! /usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/grep -q "\"PS-pmu580-ready\" = \"Yes\""; then
     echo "timed out waiting for PS-pmu580-ready=Yes"; exit 1
 fi
+# v0.47.0: the NAFLL board objects (VOLT PSV 700..1050 mV / 6250 uV step, 1442.812 MHz lock) are
+# calibrated for MX350 (GP107).  On GP108 / MX150 keep the VBIOS/PMU default clock+voltage plan.
+CHIPSET=$(/usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/sed -n 's/.*"PS-chipset" = "\([^"]*\)".*/\1/p' | /usr/bin/head -1)
+if [ "$CHIPSET" != "GP107" ] && [ ! -e /var/db/mx350-pmu580-nafll-force ]; then
+    echo "PS-chipset=${CHIPSET:-unknown}: MX350 NAFLL init + 1442.812 MHz lock skipped (touch /var/db/mx350-pmu580-nafll-force to override)"
+    exit 0
+fi
 if ! /usr/sbin/ioreg -r -c PascalGPU -d 1 2>/dev/null | /usr/bin/grep -q "\"PS-nafll-lut-ready\" = \"Yes\""; then
     /usr/local/bin/pmu580ctl nafll-init || exit 1
 else

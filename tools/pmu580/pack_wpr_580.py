@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 meqinxi-hub (https://github.com/meqinxi-hub/mx350-macos-driver)
-"""pack_wpr_580.py - Build GP107/MX350 580.196.11 WPR blob (PMU + SEC2 v2 + FECS + GPCCS).
+"""pack_wpr_580.py - Build GP107/MX350 or GP108/MX150 580.196.11 WPR blob (PMU + SEC2 v2 + FECS + GPCCS).
 
 Follows nouveau gp102_acr_wpr_layout / gp102_acr_wpr_build / nvkm_acr_lsfw_load_sig_image_desc_v2
 for PascalGPU V6.6+ (fAcrBase = 0x7fe00000, kAcrHalfMax = 0xC0000, WPR_START = 0x7fec0000).
 
+GP108 (MX150/MX250) uses the same PMU/SEC2 580 blobs and the same sw_ctx/sw_nonctx/sw_bundle_init/
+sw_method_init firmware as GP107, but:
+  - FECS/GPCCS firmware comes from linux-firmware nvidia/gp108/gr/ (unique fecs_inst/data/sig and
+    gpccs_inst/data/sig hashes, whitelisted in kexts/PascalGPU/fw_table_01.h);
+  - nouveau gp108_gr_acr_bld_write() uses flcn_bl_dmem_desc_v2 (84 bytes) for FECS and GPCCS
+    (same fields as v1, argc/argv = 0), and GPCCS keeps LSF_FORCE_PRIV_LOAD.
+
 Usage:
-  python3 pack_wpr_580.py <580_fw_dir> <gp107_gr_fw_dir> <out_dir> [wpr_start=0x7fec0000]
+  python3 pack_wpr_580.py <580_fw_dir> <gp107_or_gp108_gr_fw_dir> <out_dir> [wpr_start=0x7fec0000] [--gp108]
+
+Chip selection: --gp108, or the gr firmware directory name contains "gp108" (e.g. .../nvidia/gp108/gr).
 """
 import hashlib, os, struct, sys
 
@@ -28,8 +37,9 @@ def u32(b, o): return struct.unpack_from('<I', b, o)[0]
 class Lsfw:
     pass
 
-def lsfw_gr(fid, name, grdir, prefix, flags):
-    l = Lsfw(); l.id, l.name, l.flags, l.bld_kind, l.bld_size = fid, name, flags, 'v1', SZ_BLD_V1
+def lsfw_gr(fid, name, grdir, prefix, flags, desc_kind='v1'):
+    l = Lsfw(); l.id, l.name, l.flags, l.bld_kind = fid, name, flags, desc_kind
+    l.bld_size = SZ_BLD_V2 if desc_kind == 'v2' else SZ_BLD_V1
     bl   = open(os.path.join(grdir, prefix + 'bl.bin'), 'rb').read()
     inst = open(os.path.join(grdir, prefix + 'inst.bin'), 'rb').read()
     data = open(os.path.join(grdir, prefix + 'data.bin'), 'rb').read()
@@ -89,10 +99,14 @@ def lsfw_desc_v2(fid, name, sig_path, img_path, desc_path, bld_kind):
 
 def main():
     if len(sys.argv) < 4:
-        print("Usage: pack_wpr_580.py <580_fw_dir> <gp107_gr_fw_dir> <out_dir> [wpr_start=0x7fec0000]", file=sys.stderr)
+        print("Usage: pack_wpr_580.py <580_fw_dir> <gp107_or_gp108_gr_fw_dir> <out_dir> [wpr_start=0x7fec0000] [--gp108]", file=sys.stderr)
         sys.exit(2)
-    fw580, grdir, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
-    wpr_start = int(sys.argv[4], 0) if len(sys.argv) >= 5 else 0x7fec0000
+    args = [a for a in sys.argv[1:] if a != '--gp108']
+    gp108 = ('--gp108' in sys.argv[1:]) or ('gp108' in os.path.basename(os.path.normpath(sys.argv[2])).lower())
+    fw580, grdir, outdir = args[0], args[1], args[2]
+    wpr_start = int(args[3], 0) if len(args) >= 4 else 0x7fec0000
+    gr_desc = 'v2' if gp108 else 'v1'
+    print(f"pack_wpr_580: chip={'GP108' if gp108 else 'GP107'}, GR bl descriptor={gr_desc}")
 
     pmu = lsfw_desc_v2(
         LSF_PMU, 'PMU',
@@ -101,8 +115,8 @@ def main():
         os.path.join(fw580, 'pmu-gp102-desc-580.196.bin'),
         'v1',
     )
-    fecs  = lsfw_gr(LSF_FECS,  'FECS',  grdir, 'fecs_',  0)
-    gpccs = lsfw_gr(LSF_GPCCS, 'GPCCS', grdir, 'gpccs_', LSF_FORCE_PRIV_LOAD)
+    fecs  = lsfw_gr(LSF_FECS,  'FECS',  grdir, 'fecs_',  0, gr_desc)
+    gpccs = lsfw_gr(LSF_GPCCS, 'GPCCS', grdir, 'gpccs_', LSF_FORCE_PRIV_LOAD, gr_desc)
     sec2  = lsfw_desc_v2(
         LSF_SEC2, 'SEC2',
         os.path.join(fw580, 'sec2-gp102-sig-580.196.bin'),
@@ -139,14 +153,17 @@ def main():
         struct.pack_into('<12I', blob, l.off_lsb + SZ_SIG, *tail)
         blob[l.off_img:l.off_img + len(l.img)] = l.img
         base = l.off_img + l.app_start_offset
-        code = base + l.app_resident_code_offset if l.bld_kind == 'v1' else base
+        sec2_v2 = (l.id == LSF_SEC2 and l.bld_kind == 'v2')
+        code = base if sec2_v2 else base + l.app_resident_code_offset
         data = base + l.app_resident_data_offset
-        ctx = FALCON_DMAIDX_UCODE if l.bld_kind == 'v1' else FALCON_SEC2_DMAIDX_UCODE
+        ctx = FALCON_SEC2_DMAIDX_UCODE if sec2_v2 else FALCON_DMAIDX_UCODE
         b = struct.pack('<8I', *([0]*8)) + struct.pack('<I', ctx) + struct.pack('<Q', code + wpr_start) + \
             struct.pack('<5I', l.app_resident_code_offset, l.app_resident_code_size, 0, 0, l.app_imem_entry) + \
             struct.pack('<Q', data + wpr_start) + struct.pack('<I', l.app_resident_data_size)
         if l.bld_kind == 'v2':
-            b += struct.pack('<2I', 1, SEC2_EMEM_ADDR)
+            # flcn_bl_dmem_desc_v2: argc/argv.  SEC2 bootloader gets the EMEM argv; GP108 GR
+            # FECS/GPCCS descriptors (gp108_gr_acr_bld_write) leave them zero.
+            b += struct.pack('<2I', 1, SEC2_EMEM_ADDR) if sec2_v2 else struct.pack('<2I', 0, 0)
         assert len(b) == l.bld_size
         blob[l.off_bld:l.off_bld + len(b)] = b
         print(f"  {l.name:5s} (id={l.id}): lsb=0x{l.off_lsb:05x} img=0x{l.off_img:05x} len={len(l.img):6d} ucode=0x{l.ucode_size:x} data=0x{l.data_size:x} bld=0x{l.off_bld:05x} code_va=0x{code+wpr_start:08x}")

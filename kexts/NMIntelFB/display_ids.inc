@@ -1,5 +1,6 @@
 // generated from tools/igfx/display_versions.json (Linux include/drm/intel/pciids.h, MIT)
 {0x9b3e, 9}, {0x9b41, 9}, {0x3e9b, 9}, // CFL/CML-U Gen9 eDP
+{0x5916, 9}, {0x5912, 9}, {0x5917, 9}, {0x591b, 9}, {0x591e, 9}, // SKL/KBL-U Gen9 (KBL-R UHD 620 = 0x5917, MECHREVO S1)
 {0x4626, 13},
 {0x4628, 13},
 {0x462a, 13},

@@ -189,6 +189,21 @@ int main(int argc, char **argv) {
     }
     if (!gpu) { fprintf(stderr, "mx350-governor: PascalGPU not found\n"); return 1; }
 
+    // v0.47.0: tier table (810..2936 MHz GPC2CLK / 800..1025 mV) is calibrated for MX350 GP107M.
+    // Refuse to drive any other chipset (e.g. GP108 / MX150) unless explicitly overridden.
+    {
+        char chipset[32] = {};
+        if (read_prop_str(gpu, CFSTR("PS-chipset"), chipset, sizeof chipset) && strcmp(chipset, "GP107") != 0) {
+            const char *allow = getenv("MX350_GOVERNOR_ALLOW_GP108");
+            if (!(allow && allow[0] == '1')) {
+                fprintf(stderr, "mx350-governor: PS-chipset=%s; GP107-only governor disabled (set MX350_GOVERNOR_ALLOW_GP108=1 to force)\n", chipset);
+                IOObjectRelease(gpu);
+                if (accel) IOObjectRelease(accel);
+                return 0;
+            }
+        }
+    }
+
     io_connect_t conn = IO_OBJECT_NULL;
     kern_return_t kr = IOServiceOpen(gpu, mach_task_self(), 0, &conn);
     if (kr != KERN_SUCCESS) {
