@@ -1,0 +1,48 @@
+name: Build kexts (x86_64)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # macOS 15 Intel runner (x86_64).  (macOS runner capacity can queue for a long time
+    # on public repos; retry the job later if GitHub cannot acquire a runner.)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          sw_vers
+          xcodebuild -version || true
+          xcrun clang++ --version | head -1
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          echo "SDK=$SDK"
+          ls "$SDK/System/Library/Frameworks" | grep -i kernel || true
+
+      - name: Build PascalGPU (and any other kext whose headers are present)
+        run: bash scripts/build-kexts.sh build
+
+      - name: Show build output
+        if: always()
+        run: |
+          ls -la build || true
+          for k in build/*.kext; do
+            [ -d "$k" ] || continue
+            echo "== $k =="
+            plutil -lint "$k/Contents/Info.plist" || true
+            file "$k/Contents/MacOS/"* || true
+            /usr/bin/dwarfdump --uuid "$k/Contents/MacOS/"* 2>/dev/null || true
+          done
+
+      - name: Upload kexts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kexts-x86_64
+          path: build/*.kext
+          if-no-files-found: error
