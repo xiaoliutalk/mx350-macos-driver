@@ -48,6 +48,7 @@ LINK_FLAGS=(
   -arch "$ARCH"
   -mkernel
   -nostdlib
+  -mmacosx-version-min=$MACOS_MIN
   -Wl,-kext
   -Wl,-no_compact_unwind
   -L "$SDKROOT/usr/lib"
