@@ -18,6 +18,7 @@ SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 KFW="$SDKROOT/System/Library/Frameworks/Kernel.framework"
 KFW_V="$KFW/Versions/A"
 ARCH="x86_64"
+MACOS_MIN="${MACOS_MIN:-12.0}"
 
 COMMON_FLAGS=(
   -arch "$ARCH"
@@ -29,6 +30,7 @@ COMMON_FLAGS=(
   -fno-common
   -fno-strict-aliasing
   -std=gnu++17
+  -mmacosx-version-min=$MACOS_MIN
   -nostdinc++
   -isysroot "$SDKROOT"
   -I "$KFW_V/Headers"
